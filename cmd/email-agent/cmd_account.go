@@ -234,11 +234,12 @@ func runAccountRemove(ctx context.Context, ar *repo.AccountRepo, ref string) err
 		fmt.Println("Cancelled.")
 		return nil
 	}
-	if confirm(sc, "Also delete its stored emails and sync state?", false) {
+	if confirm(sc, "Also delete everything stored for it (emails, classifications, digests, "+
+		"learned senders, rules and clauses, sync state)?", false) {
 		if err := ar.PurgeData(ctx, acc.ID); err != nil {
 			return err
 		}
-		fmt.Println("Deleted stored emails and sync state.")
+		fmt.Println("Deleted the account's stored data.")
 	}
 	if err := ar.Delete(ctx, acc.ID); err != nil {
 		return err

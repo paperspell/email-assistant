@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/paperspell/email-assistant/internal/domain"
+	"github.com/paperspell/email-assistant/internal/pkg/errx"
 )
 
 // AccountRepo provides persistence for configured email accounts.
@@ -123,14 +124,54 @@ func (r *AccountRepo) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// PurgeData removes an account's emails and sync_state rows. It does not remove
-// the account itself — call Delete for that.
+// accountEmails and accountDigests select the ids of an account's emails and
+// digests, for rows that point at them rather than at the account.
+const (
+	accountEmails  = `SELECT id FROM emails WHERE account_id = ?`
+	accountDigests = `SELECT id FROM digests WHERE account_id = ?`
+)
+
+// purgeSteps lists, in a foreign-key-safe order, every table that holds data of
+// an account. Rows that reference emails or digests go before those rows.
+var purgeSteps = []struct{ table, query string }{
+	{"classifications", `DELETE FROM classifications WHERE email_id IN (` + accountEmails + `)`},
+	{"llm_audit_log", `DELETE FROM llm_audit_log WHERE email_id IN (` + accountEmails + `)`},
+	{"digest_items", `DELETE FROM digest_items
+		WHERE digest_id IN (` + accountDigests + `) OR email_id IN (` + accountEmails + `)`},
+	{"digest_messages", `DELETE FROM digest_messages WHERE digest_id IN (` + accountDigests + `)`},
+	{"digests", `DELETE FROM digests WHERE account_id = ?`},
+	{"pending_actions", `DELETE FROM pending_actions WHERE account_id = ?`},
+	{"senders", `DELETE FROM senders WHERE account_id = ?`},
+	{"domains", `DELETE FROM domains WHERE account_id = ?`},
+	{"filter_rules", `DELETE FROM filter_rules WHERE account_id = ?`},
+	{"llm_clauses", `DELETE FROM llm_clauses WHERE account_id = ?`},
+	{"emails", `DELETE FROM emails WHERE account_id = ?`},
+	{"sync_state", `DELETE FROM sync_state WHERE account_id = ?`},
+}
+
+// PurgeData removes everything stored for an account except the account row:
+// its emails together with their classifications, LLM audit entries and digest
+// items, its digests, pending Telegram actions, learned sender and domain
+// scores, filter rules, LLM clauses and sync state. It runs in one transaction,
+// so a failure leaves the data as it was. Call Delete to remove the account.
 func (r *AccountRepo) PurgeData(ctx context.Context, accountID string) error {
-	if _, err := r.db.ExecContext(ctx, `DELETE FROM emails WHERE account_id = ?`, accountID); err != nil {
-		return fmt.Errorf("purge account emails: %w", err)
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errx.Wrap(ctx, err, "begin purge transaction", "accountID", accountID)
 	}
-	if _, err := r.db.ExecContext(ctx, `DELETE FROM sync_state WHERE account_id = ?`, accountID); err != nil {
-		return fmt.Errorf("purge account sync_state: %w", err)
+	defer tx.Rollback() //nolint:errcheck
+
+	for _, step := range purgeSteps {
+		args := make([]any, strings.Count(step.query, "?"))
+		for i := range args {
+			args[i] = accountID
+		}
+		if _, err := tx.ExecContext(ctx, step.query, args...); err != nil {
+			return errx.Wrap(ctx, err, "purge account data", "table", step.table, "accountID", accountID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return errx.Wrap(ctx, err, "commit purge", "accountID", accountID)
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/paperspell/email-assistant/internal/db"
 	"github.com/paperspell/email-assistant/internal/domain"
+	"github.com/paperspell/email-assistant/internal/pkg/timex"
 )
 
 func setupAccountRepo(t *testing.T) *AccountRepo {
@@ -229,4 +230,128 @@ func TestAccountRepo_TelegramChatRoundTrip(t *testing.T) {
 	mine, err := r.Get(ctx, "me@gmail.com")
 	require.NoError(t, err)
 	assert.Zero(t, mine.TelegramChatID)
+}
+
+// seedAccountData writes one row into every table that holds data of the
+// account, with ids prefixed by the account id so two accounts never collide.
+// n keeps the globally unique Telegram ids apart.
+func seedAccountData(t *testing.T, r *AccountRepo, acc string, n int64) {
+	t.Helper()
+	ctx := context.Background()
+	now := timex.NowUTC().Format(time.RFC3339)
+	email, digest := acc+"-email", acc+"-digest"
+	stmts := []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO emails (id, account_id, message_uid, date, received_at) VALUES (?, ?, ?, ?, ?)`,
+			[]any{email, acc, n, now, now}},
+		{`INSERT INTO classifications (id, email_id, level, classified_at) VALUES (?, ?, 'high', ?)`,
+			[]any{acc + "-cls", email, now}},
+		{`INSERT INTO llm_audit_log (id, email_id, provider, model, content_mode, bytes_sent, created_at)
+			VALUES (?, ?, 'gemini', 'm', 'headers_only', 10, ?)`,
+			[]any{acc + "-audit", email, now}},
+		{`INSERT INTO digests (id, account_id, digest_date, tg_message_id, sent_at) VALUES (?, ?, '2026-12-14', ?, ?)`,
+			[]any{digest, acc, n, now}},
+		{`INSERT INTO digest_messages (digest_id, part_no, tg_message_id, tg_chat_id) VALUES (?, 1, ?, 1)`,
+			[]any{digest, n}},
+		{`INSERT INTO digest_items (digest_id, seq_no, email_id) VALUES (?, 1, ?)`,
+			[]any{digest, email}},
+		{`INSERT INTO pending_actions (chat_id, kind, email_id, account_id, created_at) VALUES (?, 'clause', ?, ?, ?)`,
+			[]any{n, email, acc, now}},
+		{`INSERT INTO senders (id, account_id, email, updated_at) VALUES (?, ?, 'sender@example.com', ?)`,
+			[]any{acc + "-sender", acc, now}},
+		{`INSERT INTO domains (id, account_id, domain, updated_at) VALUES (?, ?, 'example.com', ?)`,
+			[]any{acc + "-domain", acc, now}},
+		{`INSERT INTO filter_rules (id, account_id, type, value) VALUES (?, ?, 'sender', 'sender@example.com')`,
+			[]any{acc + "-rule", acc}},
+		{`INSERT INTO llm_clauses (id, account_id, text) VALUES (?, ?, 'invoices matter')`,
+			[]any{acc + "-clause", acc}},
+		{`INSERT INTO sync_state (account_id, last_uid, synced_at) VALUES (?, ?, ?)`,
+			[]any{acc, n, now}},
+	}
+	for _, s := range stmts {
+		_, err := r.db.ExecContext(ctx, s.query, s.args...)
+		require.NoError(t, err, s.query)
+	}
+}
+
+// accountRowCounts counts, per table, the rows that belong to the account.
+func accountRowCounts(t *testing.T, r *AccountRepo, acc string) map[string]int {
+	t.Helper()
+	email, digest := acc+"-email", acc+"-digest"
+	queries := map[string]struct {
+		query string
+		arg   string
+	}{
+		"emails":          {`SELECT COUNT(*) FROM emails WHERE account_id = ?`, acc},
+		"classifications": {`SELECT COUNT(*) FROM classifications WHERE email_id = ?`, email},
+		"llm_audit_log":   {`SELECT COUNT(*) FROM llm_audit_log WHERE email_id = ?`, email},
+		"digests":         {`SELECT COUNT(*) FROM digests WHERE account_id = ?`, acc},
+		"digest_messages": {`SELECT COUNT(*) FROM digest_messages WHERE digest_id = ?`, digest},
+		"digest_items":    {`SELECT COUNT(*) FROM digest_items WHERE digest_id = ?`, digest},
+		"pending_actions": {`SELECT COUNT(*) FROM pending_actions WHERE account_id = ?`, acc},
+		"senders":         {`SELECT COUNT(*) FROM senders WHERE account_id = ?`, acc},
+		"domains":         {`SELECT COUNT(*) FROM domains WHERE account_id = ?`, acc},
+		"filter_rules":    {`SELECT COUNT(*) FROM filter_rules WHERE account_id = ?`, acc},
+		"llm_clauses":     {`SELECT COUNT(*) FROM llm_clauses WHERE account_id = ?`, acc},
+		"sync_state":      {`SELECT COUNT(*) FROM sync_state WHERE account_id = ?`, acc},
+	}
+	counts := make(map[string]int, len(queries))
+	for table, q := range queries {
+		counts[table] = countRows(t, r, q.query, q.arg)
+	}
+	return counts
+}
+
+func countRows(t *testing.T, r *AccountRepo, query, arg string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, r.db.QueryRowContext(context.Background(), query, arg).Scan(&n), query)
+	return n
+}
+
+func TestAccountRepo_PurgeDataRemovesEverythingOfTheAccountOnly(t *testing.T) {
+	// Classifications and the LLM audit log reference emails by foreign key:
+	// deleting the emails first used to fail with "FOREIGN KEY constraint
+	// failed" for any account whose mail had been classified.
+	r := setupAccountRepo(t)
+	ctx := context.Background()
+	require.NoError(t, r.Upsert(ctx, sampleAccount("gone@example.com")))
+	require.NoError(t, r.Upsert(ctx, sampleAccount("kept@example.com")))
+	seedAccountData(t, r, "gone@example.com", 1)
+	seedAccountData(t, r, "kept@example.com", 2)
+
+	require.NoError(t, r.PurgeData(ctx, "gone@example.com"))
+
+	for table, n := range accountRowCounts(t, r, "gone@example.com") {
+		assert.Zero(t, n, "purged account still has rows in %s", table)
+	}
+	for table, n := range accountRowCounts(t, r, "kept@example.com") {
+		assert.Equal(t, 1, n, "other account lost its row in %s", table)
+	}
+	// PurgeData leaves the account row to Delete.
+	got, err := r.Get(ctx, "gone@example.com")
+	require.NoError(t, err)
+	assert.NotNil(t, got)
+}
+
+func TestAccountRepo_PurgeDataIsAllOrNothing(t *testing.T) {
+	r := setupAccountRepo(t)
+	ctx := context.Background()
+	require.NoError(t, r.Upsert(ctx, sampleAccount("a@example.com")))
+	seedAccountData(t, r, "a@example.com", 1)
+	// Break the last step so the purge fails after deleting everything else.
+	_, err := r.db.ExecContext(ctx, `DROP TABLE sync_state`)
+	require.NoError(t, err)
+
+	require.Error(t, r.PurgeData(ctx, "a@example.com"))
+
+	for _, q := range []struct{ query, arg string }{
+		{`SELECT COUNT(*) FROM emails WHERE account_id = ?`, "a@example.com"},
+		{`SELECT COUNT(*) FROM classifications WHERE email_id = ?`, "a@example.com-email"},
+		{`SELECT COUNT(*) FROM senders WHERE account_id = ?`, "a@example.com"},
+	} {
+		assert.Equal(t, 1, countRows(t, r, q.query, q.arg), "a failed purge must roll back: %s", q.query)
+	}
 }
