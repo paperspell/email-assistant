@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/paperspell/email-assistant/internal/domain"
+	"github.com/paperspell/email-assistant/internal/pkg/errx"
 )
 
 // AccountRepo provides persistence for configured email accounts.
@@ -156,7 +157,7 @@ var purgeSteps = []struct{ table, query string }{
 func (r *AccountRepo) PurgeData(ctx context.Context, accountID string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin purge tx: %w", err)
+		return errx.Wrap(ctx, err, "begin purge transaction", "accountID", accountID)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
@@ -166,11 +167,11 @@ func (r *AccountRepo) PurgeData(ctx context.Context, accountID string) error {
 			args[i] = accountID
 		}
 		if _, err := tx.ExecContext(ctx, step.query, args...); err != nil {
-			return fmt.Errorf("purge account %s: %w", step.table, err)
+			return errx.Wrap(ctx, err, "purge account data", "table", step.table, "accountID", accountID)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit purge: %w", err)
+		return errx.Wrap(ctx, err, "commit purge", "accountID", accountID)
 	}
 	return nil
 }

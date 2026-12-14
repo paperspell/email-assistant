@@ -10,6 +10,7 @@ import (
 
 	"github.com/paperspell/email-assistant/internal/db"
 	"github.com/paperspell/email-assistant/internal/domain"
+	"github.com/paperspell/email-assistant/internal/pkg/timex"
 )
 
 func setupAccountRepo(t *testing.T) *AccountRepo {
@@ -237,7 +238,7 @@ func TestAccountRepo_TelegramChatRoundTrip(t *testing.T) {
 func seedAccountData(t *testing.T, r *AccountRepo, acc string, n int64) {
 	t.Helper()
 	ctx := context.Background()
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := timex.NowUTC().Format(time.RFC3339)
 	email, digest := acc+"-email", acc+"-digest"
 	stmts := []struct {
 		query string
